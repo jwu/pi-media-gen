@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { keyText } from "@earendil-works/pi-coding-agent"
 import type { JsonObject, JsonValue } from "@earendil-works/pi-ai"
 import { Text } from "@earendil-works/pi-tui"
+import { compactMedia, displaySize, expandedMedia, mediaCall } from "./media-render.ts"
 import { Type, type Static } from "typebox"
 import { PROVIDER_IDS, type Channel, type ChannelDeps } from "./channels/types.ts"
 import { shortName } from "./preferences.ts"
@@ -157,6 +158,7 @@ export interface ImageGenDetails {
   provider?: string
   model?: string
   imageCount: number
+  previewIndex?: number
   upstreamMs?: number
   warnings: string[]
   usage?: { input?: number; output?: number; total?: number }
@@ -178,49 +180,38 @@ function formatSeconds(ms: number): string {
 
 type ImageGenParams = Static<typeof Parameters>
 
-/** 折叠时提示词预览的最大字符数。 */
-const COLLAPSED_PROMPT_CHARS = 80
 /** 折叠时结果卡片里展示的最大路径条数。 */
 const COLLAPSED_RESULT_PATHS = 3
 /** 展开/收起工具输出的键位（默认 ctrl+o；鼠标点击走同一状态）。 */
 const EXPAND_KEY = "app.tools.expand" as const
 
-function expandHint(theme: Theme): string {
-  return theme.fg("dim", ` (${keyText(EXPAND_KEY)} to expand)`)
+// Pi 在同一工具行的调用和结果渲染器之间共享 state。结果可能在创建调用组件后才到达。
+interface ImageRow {
+  model?: string
+  count?: number
+  failed?: boolean
 }
 
-function truncateInline(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text
-  return `${text.slice(0, Math.max(0, maxChars - 3))}...`
-}
-
-function firstPromptLine(prompt: string): string {
-  const breakIndex = prompt.search(/\r?\n/)
-  const line = breakIndex === -1 ? prompt : prompt.slice(0, breakIndex)
-  return line.trim()
-}
-
-/** 折叠态只保留 `image_gen "提示词首行" (ctrl+o to expand)` 一行。 */
-function formatCallCollapsed(args: ImageGenParams, theme: Theme): string {
-  const prompt = typeof args.prompt === "string" ? args.prompt.trim() : ""
-  const preview = truncateInline(firstPromptLine(prompt), COLLAPSED_PROMPT_CHARS)
-  const renderedPrompt = preview.length > 0 ? ` ${theme.fg("accent", `"${preview}"`)}` : ""
-  return `${theme.fg("toolTitle", theme.bold("image_gen"))}${renderedPrompt}${expandHint(theme)}`
-}
-
-/** 展开态显示完整提示词（保留换行）与非默认参数。 */
-function formatCallExpanded(args: ImageGenParams, theme: Theme): string {
-  const prompt = typeof args.prompt === "string" ? args.prompt.replace(/\r/g, "").trim() : ""
-  const lines = [theme.fg("toolTitle", theme.bold("image_gen"))]
-  if (prompt.length > 0) {
-    for (const line of prompt.split("\n")) lines.push(theme.fg("toolOutput", line))
-  }
-  const params = expandedParamLines(args)
-  if (params.length > 0) {
-    lines.push("")
-    for (const param of params) lines.push(theme.fg("muted", `  ${param}`))
-  }
-  return lines.join("\n")
+function compactCall(args: ImageGenParams, theme: Theme, row: ImageRow, started: boolean, width: number): string[] {
+  if (width <= 0) return []
+  const requested = typeof args.n === "number" && Number.isInteger(args.n) && args.n > 0 ? args.n : 1
+  const partial = row.count !== undefined && row.count < requested
+  const status = row.failed ? theme.fg("error", "! 失败")
+    : partial ? theme.fg("warning", "! 部分完成")
+    : row.count !== undefined ? theme.fg("success", "✓ 已完成")
+    : theme.fg("warning", row.model ? "● 生成中" : started ? "● 解析中" : "○ 准备中")
+  const model = row.model || (typeof args.model === "string" ? args.model : "")
+  const number = row.count === undefined ? `请求 ${requested} 张`
+    : partial ? `生成 ${row.count}/${requested} 张` : `生成 ${row.count} 张`
+  const refs = args.references ?? args.reference_images
+  return compactMedia({
+    tool: "image_gen", status, model, count: number, prompt: args.prompt,
+    specs: [
+      displaySize(args.size), args.aspectRatio, args.resolution, args.quality,
+      typeof args.outputFormat === "string" ? args.outputFormat.toUpperCase() : undefined,
+      Array.isArray(refs) && refs.length ? `参考图 ${refs.length} 张` : undefined,
+    ],
+  }, theme, width)
 }
 
 function expandedParamLines(args: ImageGenParams): string[] {
@@ -235,7 +226,7 @@ function expandedParamLines(args: ImageGenParams): string[] {
     lines.push(`${label}: ${String(value)}`)
   }
   push("model", args.model)
-  push("n", args.n)
+  push("n", args.n ?? 1)
   push("size", args.size)
   push("quality", args.quality)
   push("background", args.background)
@@ -251,6 +242,7 @@ function expandedParamLines(args: ImageGenParams): string[] {
   push("partialImages", args.partialImages)
   push("complexity", args.complexity)
   push("outputPath", args.outputPath)
+  push("returnImage", args.returnImage)
   return lines
 }
 
@@ -378,23 +370,32 @@ export function registerImageGenTool(
     executionMode: "sequential",
     annotations: { openWorldHint: true, readOnlyHint: false, idempotentHint: false },
 
-    // 折叠显示提示词首行，展开显示完整提示词与非默认参数；
-    // ctrl+o（app.tools.expand）与鼠标点击共用同一个 expanded 状态。
     renderCall(args, theme, context) {
-      const text = context.expanded
-        ? formatCallExpanded(args, theme)
-        : formatCallCollapsed(args, theme)
-      return new Text(text, 0, 0)
+      const state: { image?: ImageRow } = context.state ?? {}
+      return mediaCall(() => state.image, (row, width) => {
+        if (!context.expanded) return compactCall(args, theme, row ?? {}, context.executionStarted, width)
+        const params = expandedParamLines({ ...args, model: row?.model ?? args.model })
+        return expandedMedia("image_gen", args.prompt, params, theme, width)
+      })
     },
 
     renderResult(result, options, theme, context) {
-      if (options.isPartial) {
-        const progress = result.content.find((item) => item.type === "text")
-        return new Text(theme.fg("warning", progress?.text ?? "Generating image(s)..."), 0, 0)
-      }
+      const details = result.details as ImageGenDetails | undefined
+      const failed = context.isError || !!details?.error
+      if (context.state) context.state.image = {
+        model: details?.model,
+        failed,
+        count: options.isPartial || failed ? undefined : details?.imageCount,
+      } satisfies ImageRow
       const textBlock = result.content.find((block) => block.type === "text")
       const output = textBlock?.type === "text" ? textBlock.text : ""
-      const details = result.details as ImageGenDetails | undefined
+      if (options.isPartial) {
+        if (context.state && details?.model && !options.expanded && details.previewIndex === undefined) {
+          return { render: () => [], invalidate() {} }
+        }
+        const progress = details?.previewIndex !== undefined ? `已收到第 ${details.previewIndex} 次预览` : output
+        return new Text(theme.fg("warning", progress || "生成中…"), 0, 0)
+      }
       const text = formatImageGenResult(details, output, options.expanded, context.isError, theme)
       return new Text(text, 0, 0)
     },
@@ -415,6 +416,7 @@ export function registerImageGenTool(
         return failure(toImageGenError(error))
       }
 
+      let selectedModel: string | undefined
       try {
         await options.waitForDiscovery?.()
         const deps = options.createDeps(ctx, config)
@@ -444,6 +446,13 @@ export function registerImageGenTool(
           cwd: ctx.cwd,
           confirmPaidFallback: async warning => ctx.hasUI && ctx.ui.confirm("Use a paid API?", warning, { signal }),
           notifyFallback: warning => { if (ctx.hasUI) ctx.ui.notify(warning, "warning") },
+          onGenerating(model) {
+            selectedModel = model
+            if (ctx.mode === "tui") onUpdate?.({
+              content: [{ type: "text", text: `Generating ${params.n ?? 1} image(s) with ${model}…` }],
+              details: { paths: [], warnings: [], imageCount: 0, model },
+            })
+          },
           onPartialImage: ({ index, image }) => {
             const mimeType = detectImageMime(image)
             if (!onUpdate || !mimeType) return
@@ -454,7 +463,7 @@ export function registerImageGenTool(
                   { type: "image" as const, data: Buffer.from(image).toString("base64"), mimeType },
                 ]),
               ],
-              details: { paths: [], warnings: [], imageCount: 0 },
+              details: { paths: [], warnings: [], imageCount: 0, model: selectedModel, previewIndex: index },
             })
           },
           config,
@@ -492,7 +501,7 @@ export function registerImageGenTool(
           structuredContent: structuredFrom(result),
         }
       } catch (error) {
-        return failure(toImageGenError(error))
+        return failure(toImageGenError(error), selectedModel)
       }
     },
   })
@@ -503,8 +512,9 @@ function toImageGenError(error: unknown): ImageGenError {
   return new ImageGenError("Image generation failed. Try again shortly.")
 }
 
-function failure(error: ImageGenError) {
+function failure(error: ImageGenError, model?: string) {
   const details: ImageGenDetails = {
+    ...(model ? { model } : {}),
     paths: [],
     imageCount: 0,
     warnings: [],

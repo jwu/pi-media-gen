@@ -159,6 +159,7 @@ export interface RunGenerationOptions {
   signal?: AbortSignal
   confirmPaidFallback?: (warning: string) => Promise<boolean>
   notifyFallback?: (warning: string) => void
+  onGenerating?: (model: string) => void
   onPartialImage?: GenerateInput["onPartialImage"]
 }
 
@@ -226,6 +227,7 @@ export async function runGeneration(options: RunGenerationOptions): Promise<Gene
       warnings.push(model.warning)
     }
     signal?.throwIfAborted()
+    options.onGenerating?.(model.id)
     const output = await channel.generate(input, deps, signal)
     if (channel.id === "magpie") {
       const vendor = model.modelId.split("/")[0]

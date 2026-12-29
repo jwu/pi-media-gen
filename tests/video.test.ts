@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent"
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui"
 import { defaultConfig, type ImageGenConfig } from "../src/config.ts"
 import { discoverVideos, type VideoJob } from "../src/video/magpie.ts"
 import { runVideo, type VideoRequest } from "../src/video/runner.ts"
@@ -68,6 +69,74 @@ function setup(...responses: Response[]) {
   }
   return { run, deps, waits, updates, calls: http.calls, tool, notifications }
 }
+
+function videoView(tool: ToolDefinition, args: VideoRequest) {
+  const theme = { fg: (_: string, s: string) => s, bold: (s: string) => s } as unknown as Theme
+  const state = {}
+  const call = (expanded: boolean) => tool.renderCall!(args, theme, { state, expanded } as never)
+  const compact = call(false)
+  return (result: unknown, isPartial: boolean, width = 80, expanded = false) => {
+    const component = expanded ? call(true) : compact
+    const output = tool.renderResult!(result as never, { expanded, isPartial }, theme, { state } as never)
+    return [...component.render(width), ...output.render(width)].map(line => stripTerminalSequences(line).trimEnd())
+  }
+}
+
+test("video compact rows track the actual model, progress, download and saved file", async () => {
+  const { tool } = setup(list(row), job("queued"), job("in_progress"), job("in_progress", 0),
+    job("in_progress", 45), job("completed", 100), video())
+  const preferences = { defaultModels: { video_gen: "grok-imagine-video" } }
+  await writeFile(join(cwd, "config.json"), JSON.stringify(preferences))
+  await writeFile(join(cwd, "frame.png"), PNG_BYTES)
+  const args = { size: "1280x720", duration: 5, prompt: "雨后街道\nsecond line", firstFrame: "frame.png", outputPath: "sample.mp4" }
+  const { definition } = tool(true, preferences)
+  const updates: unknown[] = []
+  const result = await definition.execute("test", args, undefined, update => { updates.push(update) }, { cwd, mode: "tui" } as never)
+  const render = videoView(definition, args)
+  expect(updates).toHaveLength(6)
+  expect(render(updates[0], true)[0]).toContain("准备中  grok-imagine-video")
+  expect(render(updates[1], true)).toEqual([
+    "video_gen  ○ 排队中  grok-imagine-video", "  1280×720 · 5s · MP4 · 首帧参考", "  雨后街道…",
+  ])
+  expect(render(updates[2], true)).toHaveLength(3)
+  expect(render(updates[3], true)[3]).toContain("0%")
+  expect(render(updates[4], true)[3]).toBe("  ━━━━━━━━━─────────── 45%")
+  expect(render(updates[4], true).join("\n")).not.toContain(jobId)
+  const expanded = render(updates[4], true, 80, true).join("\n")
+  for (const field of [model, jobId, "second line", "frame.png", "45%", "sample.mp4"]) expect(expanded).toContain(field)
+  for (let width = 1; width <= 140; width++) {
+    const lines = render(updates[4], true, width)
+    expect(lines.every(line => visibleWidth(line) <= width)).toBe(true)
+    if (width >= 3) expect(lines[3]).toContain("45%")
+  }
+  const download = render(updates[5], true)
+  expect(download).toHaveLength(3)
+  expect(download[0]).toContain("下载中")
+  const saved = render(result, false)
+  expect(saved[0]).toContain("已完成")
+  expect(saved[1]).toContain(`${mp4.length}B`)
+  expect(saved.slice(3).join("")).toContain("sample.mp4")
+})
+
+test("resume shows a late model without inventing prompt or progress and keeps recovery IDs", async () => {
+  const { tool, calls } = setup(Response.json({ id: jobId, status: "queued" }), job("queued"),
+    failure(429, { "Retry-After": "1000" }), job("failed"))
+  const { definition } = tool(false)
+  const render = videoView(definition, { jobId })
+  const updates: unknown[] = []
+  const run = () => definition.execute("test", { jobId }, undefined, update => { updates.push(update) }, { cwd, mode: "tui" } as never)
+  const pending = await run()
+  expect(render(updates[0], true).join("\n")).toContain("继续查询已有视频任务")
+  expect(render(updates[1], true)[0]).toContain("grok-imagine-video")
+  const waiting = render(pending, false, 140).join("\n")
+  expect(waiting).toContain("待续查")
+  expect(waiting).toContain(jobId)
+  expect(waiting).toContain("video_gen(")
+  const failed = render(await run(), false, 140).join("\n")
+  expect(failed).toContain("失败")
+  expect(failed).toContain(jobId)
+  expect(calls.every(c => c.init?.method === "GET")).toBe(true)
+})
 
 test("video discovery filters unrelated endpoints and preserves precise IDs and input capabilities", async () => {
   const { deps, calls } = setup(list(row, row, { ...row, kind: "image" }, { ...row, id: id + "-1.5" },

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtemp } from "node:fs/promises"
+import { mkdtemp, writeFile } from "node:fs/promises"
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type {
@@ -254,15 +255,80 @@ describe("image_gen render", () => {
   const longPrompt =
     "A cinematic photo of a cat sitting on a windowsill at golden hour, shallow depth of field, 35mm film grain and warm backlight"
 
-  test("折叠态显示截断后的提示词首行与展开提示", () => {
+  test("折叠为三行，窄屏移动数量，保留完整规格和中文提示词预览", () => {
     const { tool } = setup()
-    const text = renderToolCall(tool, { prompt: longPrompt, model: "codex/gpt-image-2" }, false)
+    const args = {
+      prompt: `中文👩‍💻 ${longPrompt}\nsecond line`, model: "magpie/openai/gpt-image-2", n: 4,
+      size: "1536x1024", quality: "high", outputFormat: "png", reference_images: ["a.png", "b.png"],
+    }
+    const ctx = { state: {}, executionStarted: true, expanded: false }
+    const component = tool.renderCall!(args, renderTheme, ctx as never)
+    const draw = (width: number) => component.render(width).map(stripTerminalSequences)
+    expect(draw(80)[0]).toBe("image_gen  ● 解析中  gpt-image-2  ·  请求 4 张")
+    expect(draw(80)[1]).toBe("  1536×1024 · high · PNG · 参考图 2 张")
+    expect(draw(80)[2]).toMatch(/^  中文👩‍💻 .*…$/)
+    expect(draw(40)[1]).toContain("请求 4 张")
+    for (let width = 1; width <= 140; width++) {
+      const lines = draw(width)
+      expect(lines).toHaveLength(3)
+      expect(lines.every(line => visibleWidth(line) <= width)).toBe(true)
+      expect(lines.join("\n")).not.toContain("second line")
+      if (lines[1]?.includes("1536")) expect(lines[1]).toContain("1536×1024")
+    }
+    expect(draw(0)).toEqual([])
+    expect(draw(80)[1]).toContain("参考图 2 张")
+    const simple = renderToolCall(tool, { prompt: "hi" }, false)
+    expect(simple).toContain("请求 1 张")
+    expect(simple).toContain("默认模型")
+    expect(simple).toContain("默认规格")
+  })
 
-    expect(text).toContain("image_gen")
-    expect(text).toContain("...")
-    expect(text).toContain("to expand")
-    expect(text).not.toContain("warm backlight")
-    expect(text).not.toContain("\n")
+  test("默认模型解析后更新同一行，预览不计入成品，实际返回不足时显示数量", async () => {
+    const ctx = await context()
+    const path = join(ctx.cwd, "config.json")
+    await writeFile(path, JSON.stringify({ defaultModels: { image_gen: "gpt-image-2" } }))
+    const prior = process.env.PI_MEDIA_GEN_CONFIG_FILE
+    process.env.PI_MEDIA_GEN_CONFIG_FILE = path
+    try {
+      const updates: unknown[] = []
+      const channel = workingChannel()
+      const { tool } = setup([{
+        ...channel,
+        async generate(input, deps, signal) {
+          expect(updates).toHaveLength(1)
+          input.onPartialImage?.({ index: 1, image: PNG_BYTES })
+          return channel.generate(input, deps, signal)
+        },
+      }])
+      const args = { prompt: "窗边的橘猫", n: 4, returnImage: false }
+      const state = {}
+      const renderCtx = { state, executionStarted: true, expanded: false, isError: false }
+      const call = tool.renderCall!(args, renderTheme, renderCtx as never)
+      const title = () => call.render(80)[0]
+      const result = await tool.execute("test", args, undefined, update => { updates.push(update) }, ctx as ExtensionToolContext)
+      expect(updates).toHaveLength(2)
+      const show = (data: unknown, isPartial = true) => tool.renderResult!(data as never,
+        { expanded: false, isPartial }, renderTheme, renderCtx as never).render(80)
+      expect(title()).toContain("解析中")
+      expect(show(updates[0])).toEqual([])
+      expect(title()).toContain("生成中  gpt-image-2  ·  请求 4 张")
+      expect(show(updates[1]).join("")).toContain("第 1 次预览")
+      expect(title()).not.toContain("1/4")
+      const expanded = tool.renderCall!(args, renderTheme, { ...renderCtx, expanded: true } as never)
+      expect(expanded.render(80).join("\n")).toContain("model: openai/gpt-image-2")
+      show(result, false)
+      expect(title()).toContain("部分完成")
+      expect(title()).toContain("生成 1/4 张")
+      show(successResult(["1", "2", "3", "4"]), false)
+      expect(title()).toContain("已完成")
+      expect(title()).toContain("生成 4 张")
+      show({ content: [], details: { error: "failed", imageCount: 0 } }, false)
+      expect(title()).toContain("失败")
+      expect(title()).not.toContain("生成 0")
+    } finally {
+      if (prior === undefined) delete process.env.PI_MEDIA_GEN_CONFIG_FILE
+      else process.env.PI_MEDIA_GEN_CONFIG_FILE = prior
+    }
   })
 
   test("展开态显示完整提示词与非默认参数，且保留换行", () => {

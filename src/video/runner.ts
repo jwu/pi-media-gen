@@ -116,8 +116,9 @@ async function runJob({ request, cwd, deps, config, signal, onProgress }: VideoO
         continue
       }
       id = next.id
+      const modelDiscovered = !model && !!next.model
       model ??= next.model
-      if (job?.status !== next.status || job.progress !== next.progress) onProgress?.(next)
+      if (modelDiscovered || job?.status !== next.status || job.progress !== next.progress) onProgress?.(next)
       job = next
       backoff = POLL_MS
       delay = POLL_MS

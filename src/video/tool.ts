@@ -5,6 +5,7 @@ import { chooseModel, shortName } from "../preferences.ts"
 import type { ImageGenToolOptions } from "../tool.ts"
 import { ImageGenError } from "../util/errors.ts"
 import { describeVideoModel, UnknownVideoStatus, validJobId, VIDEO_SIZES, type VideoModel } from "./magpie.ts"
+import { renderVideoCall, renderVideoResult } from "./render.ts"
 import { runVideo, type VideoRequest } from "./runner.ts"
 
 const output = Type.Object({
@@ -49,7 +50,10 @@ export function registerVideoGenTool(
     outputSchema: output,
     executionMode: "sequential",
     annotations: { openWorldHint: true, readOnlyHint: false, idempotentHint: false },
+    renderCall: renderVideoCall,
+    renderResult: renderVideoResult,
     async execute(_toolCallId, params: VideoRequest, signal, onUpdate, ctx) {
+      let selectedModel: string | undefined
       let jobId = validJobId(params.jobId) ? params.jobId : undefined
       let warning: string | undefined
       try {
@@ -73,7 +77,12 @@ export function registerVideoGenTool(
           } else if (warning && ctx.hasUI) {
             ctx.ui.notify(warning, "warning")
           }
-          request = { ...params, model: choice.id }
+          selectedModel = choice.id
+          request = { ...params, model: selectedModel }
+          if (ctx.mode === "tui") onUpdate?.({
+            content: [{ type: "text", text: `Preparing video with ${selectedModel}…` }],
+            details: { status: "preparing", model: selectedModel },
+          })
         }
         const result = await runVideo({
           request, cwd: ctx.cwd, config, deps: createDeps(ctx, config), signal,
@@ -81,7 +90,12 @@ export function registerVideoGenTool(
             jobId = job.id
             const progress = job.progress === undefined ? "" : ` (${job.progress}%)`
             const state = job.status === "completed" ? "downloading" : job.status
-            onUpdate?.({ content: [{ type: "text", text: `Video ${job.id} — ${state}${progress}` }], details: { jobId, status: state } })
+            selectedModel ??= job.model
+            onUpdate?.({
+              content: [{ type: "text", text: `Video ${job.id} — ${state}${progress}` }],
+              details: { jobId, status: state, ...(selectedModel ? { model: selectedModel } : {}),
+                ...(job.progress !== undefined ? { progress: job.progress } : {}) },
+            })
           },
         })
         const text = result.status === "completed"
@@ -95,7 +109,7 @@ export function registerVideoGenTool(
         const message = warning ? `Warning: ${warning}\n${reason}` : reason
         return {
           content: [{ type: "text", text: jobId ? `${message} Job ID: ${jobId}` : message }],
-          details: { error: message, ...(jobId ? { jobId } : {}) }, isError: true,
+          details: { error: message, ...(jobId ? { jobId } : {}), ...(selectedModel ? { model: selectedModel } : {}) }, isError: true,
         }
       }
     },
